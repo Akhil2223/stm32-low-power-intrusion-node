@@ -1,5 +1,6 @@
 # STM32 Low-Power Intrusion Node
 
+https://github.com/user-attachments/assets/...
 A FreeRTOS security/intrusion node on the **STM32 NUCLEO-L476RG**. It watches a door, a laser tripwire and two tamper sensors, runs an alarm state machine with an entry delay, is armed and disarmed with an **NEC IR remote**, and drives an RGB status LED, a buzzer and a relay "lock". Between events the MCU sleeps in **STOP2** and wakes only on a sensor interrupt or its low-power timer. A task-supervised **independent watchdog** resets the chip if any task hangs.
 
 **Status:** sensing, alarm logic, outputs, IR remote, watchdog and STOP2 low power all work on hardware.
