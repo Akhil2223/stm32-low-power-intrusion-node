@@ -51,6 +51,7 @@ typedef enum { ST_DISARMED = 0, ST_ARMED, ST_ENTRY_DELAY, ST_ALARM } alarm_state
 #define IR_MAX_EDGES 100
 #define IR_ADDR       0xC7EA
 #define IR_CMD_POWER  0x17
+#define TAMPER_24H   1     // 1 = shock/tilt alarm even when disarmed
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -841,8 +842,8 @@ void StartAlarmTask(void *argument)
 	    {
 	      case ST_DISARMED:
 	        if (ev == AE_BUTTON) next = ST_ARMED;
+	        else if (TAMPER_24H && tamper) next = ST_ALARM;
 	        break;
-
 	      case ST_ARMED:
 	        if (ev == AE_BUTTON) next = ST_DISARMED;
 	        else if (ev == AE_DOOR_OPEN) { osTimerStart(entryTimerHandle, ENTRY_DELAY_MS); next = ST_ENTRY_DELAY; }

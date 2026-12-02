@@ -79,6 +79,7 @@ ISRs (`HAL_GPIO_EXTI_Callback`, `HAL_COMP_TriggerCallback`) only push an event I
 
 ```
 DISARMED --button--> ARMED
+DISARMED --shock / tilt--> ALARM   (24-hour tamper zone)
 ARMED --button--> DISARMED
 ARMED --door open--> ENTRY_DELAY (starts 10 s timer)
 ARMED --tripwire broken / shock / tilt--> ALARM
@@ -87,7 +88,7 @@ ENTRY_DELAY --timer expires / shock / tilt--> ALARM
 ALARM --button--> DISARMED
 ```
 
-Shock and tilt only alarm while ARMED or in ENTRY_DELAY. Real panels usually treat tamper as a 24-hour zone that alarms even when disarmed; this build doesn't do that yet (see Roadmap).
+Shock and tilt are a **24-hour tamper zone**: like on real alarm panels, they trigger the alarm in every state, even DISARMED, so someone can't knock the node off the wall while it's disarmed. Set `TAMPER_24H 0` to limit tamper to ARMED/ENTRY_DELAY (handy while handling the board).
 
 The tripwire is ignored during the entry delay, since you walk through it after opening the door (a "follower" zone, like real alarm panels).
 
@@ -203,6 +204,7 @@ Compile-time switches in `main.c`:
 
 - `BUZZER_ENABLE` — set to 0 to mute the buzzer while testing
 - `WDG_TEST_HANG` — set to 1 to make a knock hang `sensorTask` and test the watchdog
+- `TAMPER_24H` — 1 = shock/tilt alarm even when disarmed (default), 0 = only when armed
 - `IR_DEBUG` — set to 1 to keep the MCU out of STOP2 (handy when capturing raw IR timings)
 - `IR_ADDR` / `IR_CMD_POWER` — address and arm/disarm key of your remote; the decoder prints the codes of any other key
 
@@ -219,5 +221,5 @@ Compile-time switches in `main.c`:
 - [x] STOP2 tickless idle with LPTIM1 on the 32.768 kHz LSE
 - [x] MCU current measured on the JP6 IDD jumper, before and after
 - [x] NEC IR remote arm/disarm, decoded by hand with TIM2 input capture (no library), working from STOP2
-- [ ] 24-hour tamper zone (shock/tilt alarm even when disarmed)
+- [x] 24-hour tamper zone (shock/tilt alarm even when disarmed)
 - [ ] Longer watchdog/check-in period and pulsed laser to cut wake-ups further
