@@ -47,6 +47,10 @@ typedef enum { ST_DISARMED = 0, ST_ARMED, ST_ENTRY_DELAY, ST_ALARM } alarm_state
 #define WDG_OUTPUT   (1U << 2)
 #define WDG_ALL      (WDG_SENSOR | WDG_ALARM | WDG_OUTPUT)
 #define WDG_TEST_HANG 0     // set to 1 to test: a knock (shock) freezes sensorTask
+#define IR_DEBUG     0
+#define IR_MAX_EDGES 100
+#define IR_ADDR       0xC7EA
+#define IR_CMD_POWER  0x17
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,6 +66,8 @@ COMP_HandleTypeDef hcomp2;
 IWDG_HandleTypeDef hiwdg;
 
 LPTIM_HandleTypeDef hlptim1;
+
+TIM_HandleTypeDef htim2;
 
 UART_HandleTypeDef huart2;
 
@@ -93,6 +99,13 @@ const osThreadAttr_t wdgTask_attributes = {
   .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityHigh,
 };
+/* Definitions for irTask */
+osThreadId_t irTaskHandle;
+const osThreadAttr_t irTask_attributes = {
+  .name = "irTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
 /* Definitions for sensorQueue */
 osMessageQueueId_t sensorQueueHandle;
 const osMessageQueueAttr_t sensorQueue_attributes = {
@@ -116,6 +129,10 @@ const osMutexAttr_t uartMutex_attributes = {
 /* USER CODE BEGIN PV */
 volatile alarm_state_t g_state = ST_DISARMED;
 osEventFlagsId_t wdgEventsHandle;
+volatile uint32_t ir_dur[IR_MAX_EDGES];
+volatile uint8_t  ir_count = 0;
+volatile uint32_t ir_last  = 0;
+volatile uint8_t ir_wake = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -125,10 +142,12 @@ static void MX_USART2_UART_Init(void);
 static void MX_COMP2_Init(void);
 static void MX_IWDG_Init(void);
 static void MX_LPTIM1_Init(void);
+static void MX_TIM2_Init(void);
 void StartSensorTask(void *argument);
 void StartAlarmTask(void *argument);
 void StartOutputTask(void *argument);
 void StartWdgTask(void *argument);
+void StartIrTask(void *argument);
 void EntryTimerCallback(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -191,6 +210,47 @@ static void set_buzzer(int on)
 static void set_relay(int on)
 {
   HAL_GPIO_WritePin(RELAY_GPIO_Port, RELAY_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+}
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1) {
+    uint32_t now = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+    if (ir_count < IR_MAX_EDGES) ir_dur[ir_count++] = now - ir_last;
+    ir_last = now;
+  }
+}
+static int near(uint32_t v, uint32_t t) { return v > t*3/4 && v < t*5/4; }
+
+/* 1 = valid frame, 0 = not NEC. Keys on the 4.5 ms leader gap
+   (the 9 ms mark can be lost while waking from STOP2). */
+static int nec_decode(const volatile uint32_t *d, uint8_t n, uint16_t *addr, uint8_t *cmd)
+{
+  for (uint8_t i = 1; i < n; i++) {
+    if (!near(d[i], 4500) || i + 65 > n) continue;
+    uint32_t bits = 0;
+    for (uint8_t b = 0; b < 32; b++) {
+      uint32_t mark = d[i+1+2*b], space = d[i+2+2*b];
+      if (!near(mark, 560)) return 0;
+      if (near(space, 1690)) bits |= (1UL << b);
+      else if (!near(space, 560)) return 0;
+    }
+    uint8_t c = (bits >> 16) & 0xFF, ci = (bits >> 24) & 0xFF;
+    if ((uint8_t)~c != ci) return 0;
+    *addr = bits & 0xFFFF; *cmd = c;
+    return 1;
+  }
+  return 0;
+}
+
+/* First IR edge: wake from STOP2, stay awake, let irTask collect the frame */
+void EXTI0_IRQHandler(void)
+{
+  EXTI->PR1  = EXTI_PR1_PIF0;      // clear pending
+  EXTI->IMR1 &= ~EXTI_IMR1_IM0;    // mute until this frame is handled
+  ir_count = 0;                    // start a fresh capture
+  ir_wake  = 1;                    // block STOP2
+  osThreadFlagsSet(irTaskHandle, 0x01);
 }
 /* USER CODE END 0 */
 
@@ -227,8 +287,10 @@ int main(void)
   MX_COMP2_Init();
   MX_IWDG_Init();
   MX_LPTIM1_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
   HAL_COMP_Start(&hcomp2);
+  HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
   HAL_UART_Transmit(&huart2, (uint8_t*)"Security node ready\r\n", 21, 100);
   __HAL_DBGMCU_FREEZE_IWDG();   // don't reset while paused in the debugger
 
@@ -237,6 +299,7 @@ int main(void)
    else
      HAL_UART_Transmit(&huart2, (uint8_t*)"Reset cause: normal\r\n", 21, 100);
    __HAL_RCC_CLEAR_RESET_FLAGS();
+
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -284,6 +347,9 @@ int main(void)
 
   /* creation of wdgTask */
   wdgTaskHandle = osThreadNew(StartWdgTask, NULL, &wdgTask_attributes);
+
+  /* creation of irTask */
+  irTaskHandle = osThreadNew(StartIrTask, NULL, &irTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -470,6 +536,64 @@ static void MX_LPTIM1_Init(void)
 }
 
 /**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_IC_InitTypeDef sConfigIC = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 3;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 4294967295;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_IC_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_BOTHEDGE;
+  sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+  sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+  sConfigIC.ICFilter = 4;
+  if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -592,6 +716,10 @@ static uint32_t lptim_read_cnt(void)
 
 void vPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
 {
+#if IR_DEBUG
+  return;
+#endif
+  if (ir_wake) return;     // IR frame in progress, stay awake
   if (xExpectedIdleTime < MIN_STOP2_TICKS) return;
   if (xExpectedIdleTime > MAX_STOP2_TICKS) xExpectedIdleTime = MAX_STOP2_TICKS;
 
@@ -799,6 +927,53 @@ void StartWdgTask(void *argument)
 	    }
 	  }
   /* USER CODE END StartWdgTask */
+}
+
+/* USER CODE BEGIN Header_StartIrTask */
+/**
+* @brief Function implementing the irTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartIrTask */
+void StartIrTask(void *argument)
+{
+  /* USER CODE BEGIN StartIrTask */
+	  /* PA0 stays TIM2_CH1; EXTI0 listens on the same pin for wake-up */
+	  SYSCFG->EXTICR[0] &= ~SYSCFG_EXTICR1_EXTI0;   // EXTI0 -> port A
+	  EXTI->FTSR1 |= EXTI_FTSR1_FT0;                // falling edge = IR burst start
+	  EXTI->PR1    = EXTI_PR1_PIF0;
+	  EXTI->IMR1  |= EXTI_IMR1_IM0;
+	  HAL_NVIC_SetPriority(EXTI0_IRQn, 5, 0);
+	  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+
+	  uint32_t last_ir = 0; char m[48];
+	  for(;;)
+	  {
+	    osThreadFlagsWait(0x01, osFlagsWaitAny, osWaitForever);   // sleep until EXTI0
+
+	    uint8_t prev;
+	    do { prev = ir_count; osDelay(60); } while (ir_count != prev);  // wait for edges to stop
+
+	    uint16_t addr; uint8_t cmd;
+	    if (nec_decode(ir_dur, ir_count, &addr, &cmd) == 1) {
+	      if (addr == IR_ADDR && cmd == IR_CMD_POWER) {
+	        if (osKernelGetTickCount() - last_ir > 1000) {
+	          last_ir = osKernelGetTickCount();
+	          log_str("IR: POWER -> arm/disarm\r\n");
+	          post_alarm(AE_BUTTON);
+	        }
+	      } else {
+	        snprintf(m, sizeof m, "IR: addr 0x%04X cmd 0x%02X (ignored)\r\n", addr, cmd);
+	        log_str(m);
+	      }
+	    }
+
+	    ir_wake = 0;                     // allow STOP2 again
+	    EXTI->PR1   = EXTI_PR1_PIF0;
+	    EXTI->IMR1 |= EXTI_IMR1_IM0;     // re-arm wake-up
+	  }
+  /* USER CODE END StartIrTask */
 }
 
 /* EntryTimerCallback function */
